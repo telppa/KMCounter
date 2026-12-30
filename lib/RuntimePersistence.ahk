@@ -152,23 +152,27 @@ RuntimeSnapshot()
   global DataStorageDays, devicecaps, layout
   oldCritical := A_IsCritical
   Critical
-  snap := {revision:RuntimeRevision, versions:RuntimeDirtyDays.Clone(), sections:{}}
-  for date,version in snap.versions
+  try
   {
-    values := mouse[date].Clone()
-    for key,value in keyboard[date]
+    snap := {revision:RuntimeRevision, versions:RuntimeDirtyDays.Clone(), sections:{}}
+    for date,version in snap.versions
+    {
+      values := mouse[date].Clone()
+      for key,value in keyboard[date]
+        values[key] := value
+      snap.sections[date] := values
+    }
+    values := mouse.total.Clone()
+    for key,value in keyboard.total
       values[key] := value
-    snap.sections[date] := values
+    snap.sections.total := values
+    snap.sections.history := {storage:36500, view_days:DataStorageDays}
+    snap.sections.devicecaps := {w:devicecaps.w, h:devicecaps.h}
+    snap.sections.layout := {kw:layout.kw, kh:layout.kh, ks:layout.ks, khs:layout.khs, kvs:layout.kvs}
+    return snap
   }
-  values := mouse.total.Clone()
-  for key,value in keyboard.total
-    values[key] := value
-  snap.sections.total := values
-  snap.sections.history := {storage:36500, view_days:DataStorageDays}
-  snap.sections.devicecaps := {w:devicecaps.w, h:devicecaps.h}
-  snap.sections.layout := {kw:layout.kw, kh:layout.kh, ks:layout.ks, khs:layout.khs, kvs:layout.kvs}
-  Critical, %oldCritical%
-  return snap
+  finally
+    Critical, %oldCritical%
 }
 
 RuntimePatchSection(text, section, updates)
@@ -214,11 +218,23 @@ RuntimePatchSection(text, section, updates)
   return RTrim(text,"`r`n") "`r`n" output
 }
 
-RuntimeAtomicWrite(text, path)
+RuntimeAtomicWrite(text, path, expectedStamp:="")
 {
   global RuntimePid
   stage := path ".writing-" RuntimePid
   previousStage := path ".previous-writing-" RuntimePid
+  try
+    return RuntimeReplaceFile(text,path,stage,previousStage,expectedStamp)
+  catch e
+  {
+    DllCall("DeleteFileW","WStr",stage)
+    DllCall("DeleteFileW","WStr",previousStage)
+    throw e
+  }
+}
+
+RuntimeReplaceFile(ByRef text, path, stage, previousStage, expectedStamp)
+{
   f := FileOpen(stage,"w","UTF-16")
   if (!IsObject(f))
     throw Exception("Cannot open checkpoint staging file",-1,A_LastError)
@@ -236,6 +252,8 @@ RuntimeAtomicWrite(text, path)
   FileRead, verify, %stage%
   if (ErrorLevel or !(verify == text))
     throw Exception("Checkpoint read-back mismatch")
+  if (expectedStamp!="" and RuntimeHistoryStamp(path)!=expectedStamp)
+    throw Exception("History changed while preparing the replacement")
   if (FileExist(path))
   {
     FileCopy, %path%, %previousStage%, 1
@@ -251,10 +269,45 @@ RuntimeAtomicWrite(text, path)
   return true
 }
 
+RuntimeCommitHistory(path, snap)
+{
+  global RuntimeBase, RuntimeDirtyDays, SavedCounterDates
+  text := "", stamp := ""
+  if (FileExist(path))
+  {
+    stamp := RuntimeHistoryStamp(path)
+    FileRead, text, %path%
+    if (ErrorLevel)
+      throw Exception("Cannot read current history; refusing to replace")
+  }
+  if (IsObject(RuntimeBase) and RuntimeBase.path=path and !(RuntimeBase.id == RuntimeChecksum(text)))
+    throw Exception("History changed since last full save; refusing to replace")
+  for section,values in snap.sections
+    text := RuntimePatchSection(text,section,values)
+  RuntimeAtomicWrite(text,path,stamp)
+  RuntimeBase := {path:path, id:RuntimeChecksum(text), stamp:RuntimeHistoryStamp(path), count:0, chars:StrLen(text)}
+  RuntimeClearPending(path)
+  ; A checkpoint advances the saved revision, but only a complete merge may
+  ; forget a dirty date. Preserve any input received during file I/O.
+  oldCritical := A_IsCritical
+  Critical
+  try
+  {
+    for date,version in snap.versions
+    {
+      SavedCounterDates[date] := true
+      if (RuntimeDirtyDays[date]=version)
+        RuntimeDirtyDays.Delete(date)
+    }
+  }
+  finally
+    Critical, %oldCritical%
+}
+
 SaveData(reason:="manual",force:=true)
 {
   global RuntimeSaving, RuntimeReady, RuntimeRevision, RuntimeSavedRevision
-  global RuntimeDirtyDays, SavedCounterDates, IniPath, today
+  global RuntimeBase, IniPath, today
   if (!RuntimeReady or RuntimeSaving)
     return false
   if (!force and RuntimeRevision=RuntimeSavedRevision)
@@ -266,27 +319,36 @@ SaveData(reason:="manual",force:=true)
     if (force)
       RuntimeMarkDirty()
     snap := RuntimeSnapshot()
-    text := ""
-    if (FileExist(IniPath))
+    incremental := false
+    ; Keep small files on the normal path. Merge on every 30th changed tick,
+    ; rollover, settings reload, explicit save, and exit. Idle ticks do no I/O.
+    if (!force and reason="periodic" and IsObject(RuntimeBase) and RuntimeBase.path=IniPath
+      and RuntimeBase.chars>=32768)
     {
-      FileRead, text, %IniPath%
-      if (ErrorLevel)
-        throw Exception("Cannot read current history; refusing to replace")
+      try
+      {
+        RuntimeWritePending(IniPath,RuntimeBase,snap.sections)
+        incremental := true
+      }
+      catch e
+        RuntimeLog("checkpoint_write_failed","retrying_full_save message=" e.Message)
     }
-    for section,values in snap.sections
-      text := RuntimePatchSection(text,section,values)
-    RuntimeAtomicWrite(text,IniPath)
-    oldCritical := A_IsCritical
-    Critical
-    for date,version in snap.versions
+    if (!incremental)
+      RuntimeCommitHistory(IniPath,snap)
+    else if (RuntimeBase.count>=30)
     {
-      SavedCounterDates[date] := true
-      if (RuntimeDirtyDays[date]=version)
-        RuntimeDirtyDays.Delete(date)
+      ; The small file is already durable. A busy INI must not prevent
+      ; subsequent checkpoints. Retry the merge on the next changed tick.
+      try
+      {
+        RuntimeCommitHistory(IniPath,snap)
+        incremental := false
+      }
+      catch e
+        RuntimeLog("checkpoint_merge_deferred",e.Message)
     }
     RuntimeSavedRevision := snap.revision
-    Critical, %oldCritical%
-    RuntimeLog("save_ok","reason=" reason " date=" today " revision=" snap.revision " elapsed_ms=" (A_TickCount-started))
+    RuntimeLog("save_ok","reason=" reason " date=" today " revision=" snap.revision " elapsed_ms=" (A_TickCount-started) " mode=" (incremental ? "incremental" : "full"))
     return true
   }
   catch e
@@ -341,3 +403,5 @@ RuntimeDeferredExit()
   }
   ExitApp, %RuntimeDeferredCode%
 }
+
+#Include %A_LineFile%\..\IncrementalCheckpoint.ahk

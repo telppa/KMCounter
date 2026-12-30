@@ -20,7 +20,7 @@ if (!SaveData("startup"))
 if (A_Args[2]="abrupt")
 {
   CountPhysicalKey(30)
-  if (!SaveData("checkpoint_before_abrupt"))
+  if (!SaveData("periodic",false) or !FileExist(IniPath ".pending"))
     ExitApp, 4
   CountPhysicalKey(31)
   FileAppend, ready, % A_Args[1] "\ready.txt"

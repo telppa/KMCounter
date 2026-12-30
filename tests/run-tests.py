@@ -28,6 +28,10 @@ for name in ["CounterStore.tests.ahk", "RuntimePersistence.tests.ahk"]:
 
 probe_dir = output / "lifecycle"
 probe_dir.mkdir()
+# Exercise the actual incremental path, including abrupt process termination
+# between a durable checkpoint and the next periodic save.
+history = probe_dir / "history.ini"
+history.write_text("[custom]\n" + "; synthetic padding\n" * 2000, encoding="utf-16")
 probe = tests / "RuntimeLifecycle.probe.ahk"
 args = [str(runtime), "/ErrorStdOut=UTF-8", str(probe), str(probe_dir)]
 process = subprocess.Popen(args + ["abrupt"], cwd=probe_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
@@ -44,6 +48,8 @@ finally:
         process.terminate()
     process.communicate(timeout=5)
 
+pending = probe_dir / "history.ini.pending"
+only_pending = pending.exists() and "sc30=1" not in history.read_text(encoding="utf-16")
 normal = subprocess.run(args + ["normal"], cwd=probe_dir, capture_output=True, timeout=15, creationflags=flags)
 if normal.returncode != 7:
     raise RuntimeError((normal.stdout + normal.stderr).decode("utf-8", errors="replace"))
@@ -52,6 +58,8 @@ cfg.read(probe_dir / "history.ini", encoding="utf-16")
 log = (probe_dir / "KMCounter-runtime.log").read_text(encoding="utf-8-sig")
 state = (probe_dir / "KMCounter-runtime.state").read_text(encoding="utf-8-sig")
 report["lifecycle"] = {
+    "only_small_checkpoint_changed_before_crash": only_pending,
+    "checkpoint_merged_on_restart": "event=checkpoint_recovered" in log and not pending.exists(),
     "saved_counter_survives_abrupt_exit": cfg["total"].getint("sc30") == 1,
     "unsaved_counter_not_fabricated": cfg["total"].getint("sc31", fallback=0) == 0,
     "normal_exit_flushes_latest_counter": cfg["total"].getint("sc32") == 1,

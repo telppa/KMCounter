@@ -50,6 +50,8 @@ InitializeCounterStore()
     if (ErrorLevel)
       throw Exception("Cannot read the counter file; no data has been changed", -1, IniPath)
   }
+  ; Recover before summing daily records or reading the active day.
+  RuntimeRecoverPending(IniPath,content)
   content := StrReplace(StrReplace(content, "`r`n", "`n"), "`r", "`n")
   Loop, Parse, content, `n, `r
   {
